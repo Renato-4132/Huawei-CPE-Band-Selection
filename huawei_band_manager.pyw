@@ -1575,7 +1575,7 @@ class App:
             self.alarm_lbl.config(text='⚠ ' + msg)
             self.alarm_lbl.pack(side='left', padx=(8, 0))
             self.root.title('⚠ ALERT · Huawei CPE Band Manager v' + VERSION)
-            self.root.bell()
+            self.root.tk.call('bell', '-nice')
             if not notifica(msg):
                 self.set_status('Notifica di sistema non disponibile.', 'warn')
         else:
