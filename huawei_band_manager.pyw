@@ -102,6 +102,7 @@ CELLCHG_WINDOW = 300
 MAX_LOG = 20000
 POLL_MS = 2000
 HEARTBEAT_MS = 15000
+APP_CLASS = 'Huaweibandmanager'
 CONFIG_PATH = Path.home() / '.huawei_band_manager.json'
 GITHUB_URL = 'https://github.com/Renato-4132/Huawei-CPE-Band-Selection'
 
@@ -116,7 +117,7 @@ CELL_LINE = '#44aaff'
 
 
 def dark_dialog(title, text, parent, value=None, buttons=('OK',)):
-    top = tk.Toplevel(parent)
+    top = tk.Toplevel(parent, class_=APP_CLASS)
     top.title(title)
     top.configure(bg=BG, padx=16, pady=12)
     top.resizable(False, False)
@@ -830,7 +831,7 @@ class AutoBoot:
     def open(self):
         if self.win is not None and self.win.winfo_exists():
             return self.win.lift()
-        top = self.win = tk.Toplevel(self.app.root)
+        top = self.win = tk.Toplevel(self.app.root, class_=APP_CLASS)
         top.withdraw()
         top.title('Auto reboot')
         top.resizable(False, False)
@@ -1054,7 +1055,7 @@ class SlimScroll(tk.Canvas):
 class ChartWindow:
     def __init__(self, app):
         self.app = app
-        self.top = tk.Toplevel(app.root)
+        self.top = tk.Toplevel(app.root, class_=APP_CLASS)
         self.top.title('Signal charts')
         centra(self.top, 1366, 630)
         self.top.configure(bg='#050505')
@@ -2265,7 +2266,7 @@ class App:
 
     def open_ai(self):
         text = self.ai_text()
-        top = tk.Toplevel(self.root)
+        top = tk.Toplevel(self.root, class_=APP_CLASS)
         top.title('Signal report for AI')
         centra(top, 1366, 630)
         top.configure(bg='#050505')
@@ -2320,12 +2321,6 @@ def set_icon(root, sinr=None, nsinr=None):
     if getattr(root, 'icon_state', None) == (level, color5):
         return
     root.icon_state = (level, color5)
-    if sys.platform == 'win32':
-        try:
-            import ctypes
-            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID('huawei.bandmanager')
-        except Exception:
-            pass
     img = tk.PhotoImage(master=root, width=64, height=64)
     img.put('#000000', to=(0, 0, 64, 64))
     img.put(color5, to=(6, 0, 58, 9))
@@ -2336,8 +2331,14 @@ def set_icon(root, sinr=None, nsinr=None):
 
 
 def main():
+    if sys.platform == 'win32':
+        try:
+            import ctypes
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID('huawei.bandmanager')
+        except Exception:
+            pass
     try:
-        root = tk.Tk()
+        root = tk.Tk(className=APP_CLASS)
     except tk.TclError as e:
         errore_avvio('Impossibile aprire la finestra (serve un ambiente grafico): %s' % e)
     set_icon(root)
