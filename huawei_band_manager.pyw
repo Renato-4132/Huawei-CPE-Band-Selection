@@ -52,6 +52,7 @@ def controlla_dipendenze():
 
 controlla_dipendenze()
 
+import collections
 import csv
 import hashlib
 import hmac
@@ -82,7 +83,7 @@ if sys.platform.startswith("linux"):
     os.environ["GTK_IM_MODULE"] = "none"
     os.environ["QT_IM_MODULE"] = "none"
     
-VERSION = '2.1'
+VERSION = '2.2'
 LTE_AUTO = '7E28A0E00D5'
 NR_AUTO = '4000000000000000006'
 NETBAND_ALL = '0'
@@ -912,6 +913,7 @@ class AutoBoot:
 
 TIPS = {
     'SUGGEST': 'Propose bands based on the current signal. Press SET to apply.',
+    'TRAFFIC': 'Router traffic: live speed, data used and 24 h log.',
     'OOKLA': 'Open speedtest.net in the browser.',
     'CHARTS': 'Open the signal charts.',
     'CSV': 'Save the signal samples to a CSV file.',
@@ -1211,6 +1213,239 @@ class ChartWindow:
             mark(n - 1, vals[n - 1] >= vals[n - 2])
 
 
+TRAFFIC_MS = 1000
+TRAFFIC_BUCKET = 10
+TRAFFIC_KEEP = 86400
+TRAFFIC_RECENT = 600
+
+
+def fmt_bytes(n):
+    return '%.2f GB' % (n / 1e9) if n >= 1e9 else '%.1f MB' % (n / 1e6)
+
+
+class TrafficLog:
+    # rows: [time, sum of down MB/s, sum of up MB/s, samples, bytes down, bytes up]
+    def __init__(self, app):
+        self.app = app
+        self.path = Path(CONFIG_PATH).with_name('.huawei_traffic.json')
+        self.recent = collections.deque()
+        self.rows = collections.deque()
+        self.last = None
+        self.busy = False
+        self.error = ''
+        self.saved_at = time.monotonic()
+        try:
+            for r in json.loads(self.path.read_text(encoding='utf-8')):
+                if len(r) == 6 and all(finite(v) for v in r):
+                    self.rows.append(r)
+        except Exception:
+            pass
+        self.trim(time.time())
+
+    def trim(self, now):
+        while self.rows and self.rows[0][0] < now - TRAFFIC_KEEP:
+            self.rows.popleft()
+        while self.recent and self.recent[0][0] < now - TRAFFIC_RECENT:
+            self.recent.popleft()
+
+    def save(self):
+        self.saved_at = time.monotonic()
+        try:
+            self.path.write_text(json.dumps(list(self.rows)), encoding='utf-8')
+        except OSError:
+            pass
+
+    def poll(self):
+        app = self.app
+        if app.destroyed:
+            return
+        app.root.after(TRAFFIC_MS, self.poll)
+        router = app.router
+        if router is None or app.out:
+            self.error = 'Log in to the router to see the traffic.'
+            return self.changed()
+        if not self.busy:
+            self.busy = True
+            app.bg(lambda: router.read_leaf('/api/monitoring/traffic-statistics'), self.on_data, self.on_error)
+
+    def on_error(self, e):
+        self.busy = False
+        self.error = 'Traffic read failed: %s' % e
+        self.changed()
+
+    def on_data(self, m):
+        self.busy = False
+        # the router gives rates in bytes per second and totals in bytes
+        down, up = num(m.get('currentdownloadrate')), num(m.get('currentuploadrate'))
+        if not finite(down) or not finite(up):
+            self.error = 'This router does not report the traffic speed.'
+            return self.changed()
+        self.error = ''
+        now = time.time()
+        total = (num(m.get('currentdownload')), num(m.get('currentupload')))
+        moved = [0, 0]
+        if all(finite(v) for v in total):
+            if self.last:
+                # a smaller counter means the router started a new connection
+                moved = [t - l if t >= l else t for t, l in zip(total, self.last)]
+            self.last = total
+        down, up = down / 1e6, up / 1e6
+        self.recent.append((now, down, up))
+        row = self.rows[-1] if self.rows else None
+        if row is None or now - row[0] >= TRAFFIC_BUCKET:
+            self.rows.append([now, down, up, 1, moved[0], moved[1]])
+        else:
+            for i, v in enumerate((down, up, 1, moved[0], moved[1]), 1):
+                row[i] += v
+        self.trim(now)
+        if time.monotonic() - self.saved_at >= 60:
+            self.save()
+        self.changed()
+
+    def changed(self):
+        w = self.app.traffic
+        if w and w.alive():
+            w.redraw()
+
+
+class TrafficWindow:
+    VIEWS = [('DOWNLOAD', GREEN), ('UPLOAD', CELL_LINE)]
+
+    def __init__(self, app):
+        self.app = app
+        self.win = 60
+        self.top = tk.Toplevel(app.root, class_=APP_CLASS)
+        self.top.title('Router traffic')
+        centra(self.top, 1000, 540)
+        self.top.configure(bg='#050505')
+        bar = tk.Frame(self.top, bg='#000000')
+        bar.pack(fill='x')
+        tk.Label(bar, text='Window:', bg='#000000', fg='#888888').pack(side='left', padx=(8, 4), pady=6)
+        self.win_chips = {}
+        for sec, label in [(60, '1 min'), (600, '10 min'), (3600, '1 h'), (21600, '6 h'), (86400, '24 h')]:
+            c = Chip(bar, label, lambda v=sec: self.set_win(v))
+            c.pack(side='left', padx=2)
+            self.win_chips[sec] = c
+        Chip(bar, 'CSV', self.save_csv).pack(side='left', padx=(16, 2))
+        self.info = tk.Label(bar, text='', bg='#000000', fg='#ffaa00')
+        self.info.pack(side='right', padx=10)
+        self.totals = tk.Label(self.top, text='', bg='#111111', fg=YELLOW, anchor='w', padx=10,
+                               font=('TkFixedFont', 12, 'bold'))
+        self.totals.pack(fill='x')
+        body = tk.Frame(self.top, bg='#050505')
+        body.pack(fill='both', expand=True)
+        body.columnconfigure(0, weight=1)
+        self.views = []
+        for i, (name, color) in enumerate(self.VIEWS):
+            body.rowconfigure(i, weight=1, uniform='t')
+            cell = tk.Frame(body, bg='#050505')
+            cell.grid(row=i, column=0, sticky='nsew')
+            lab = tk.Label(cell, text=name, bg='#000000', fg=color, anchor='w', font=('TkFixedFont', 12, 'bold'))
+            lab.pack(fill='x', padx=4)
+            cv = tk.Canvas(cell, bg='#080808', highlightthickness=0)
+            cv.pack(fill='both', expand=True)
+            cv.bind('<Configure>', lambda e: self.redraw())
+            self.views.append((i, name, color, lab, cv))
+        self.set_win(60)
+
+    def alive(self):
+        try:
+            return bool(self.top.winfo_exists())
+        except tk.TclError:
+            return False
+
+    def set_win(self, sec):
+        self.win = sec
+        for k, c in self.win_chips.items():
+            c.set_on(k == sec)
+        self.redraw()
+
+    def save_csv(self):
+        rows = [[datetime.fromtimestamp(r[0]).strftime('%Y-%m-%d %H:%M:%S'), round(r[1] / r[3], 3),
+                 round(r[2] / r[3], 3), int(r[4]), int(r[5])] for r in self.app.tlog.rows]
+        if not rows:
+            return self.app.set_status('No traffic samples yet.', 'warn')
+        if self.app.write_csv('traffic', ['time', 'down_MB_s', 'up_MB_s', 'down_bytes', 'up_bytes'], rows):
+            self.app.set_status('Traffic log saved: %d rows.' % len(rows), 'ok')
+
+    def points(self):
+        now = time.time()
+        frm = now - self.win
+        log = self.app.tlog
+        if self.win <= TRAFFIC_RECENT:
+            return [p for p in log.recent if p[0] >= frm], 5
+        # long windows: group the rows so that about 300 points are drawn
+        width = max(TRAFFIC_BUCKET, self.win / 300)
+        groups = {}
+        for r in log.rows:
+            if r[0] >= frm:
+                g = groups.setdefault(int(r[0] // width), [0, 0, 0, 0])
+                for i, v in enumerate((r[0] * r[3], r[1], r[2])):
+                    g[i] += v
+                g[3] += r[3]
+        return [(g[0] / g[3], g[1] / g[3], g[2] / g[3]) for g in groups.values()], 3 * width
+
+    def peak(self, col, shown):
+        # long windows draw averages: take the peak from the 10 s rows instead
+        if self.win <= TRAFFIC_RECENT:
+            return shown
+        frm = time.time() - self.win
+        return max((r[col + 1] / r[3] for r in self.app.tlog.rows if r[0] >= frm), default=shown)
+
+    def redraw(self):
+        if not self.alive():
+            return
+        now = time.time()
+        rows = self.app.tlog.rows
+        down = sum(r[4] for r in rows if r[0] >= now - self.win)
+        up = sum(r[5] for r in rows if r[0] >= now - self.win)
+        label = next(c.cget('text') for k, c in self.win_chips.items() if k == self.win)
+        text = 'Data in %s: down %s, up %s, total %s' % (label, fmt_bytes(down), fmt_bytes(up), fmt_bytes(down + up))
+        if self.win != TRAFFIC_KEEP:
+            text += '   |   24 h total %s' % fmt_bytes(sum(r[4] + r[5] for r in rows if r[0] >= now - TRAFFIC_KEEP))
+        self.totals.config(text=text)
+        self.info.config(text=self.app.tlog.error)
+        pts, gap = self.points()
+        for view in self.views:
+            self.draw(pts, gap, *view)
+
+    def draw(self, pts, gap, col, name, color, lab, cv):
+        now = time.time()
+        d = [(p[0], p[col + 1]) for p in pts]
+        vals = [v for _, v in d]
+        text = name + '  ---'
+        if d:
+            last = self.app.tlog.recent[-1] if self.app.tlog.recent else None
+            text = '%s  %s MB/s   avg %.2f  peak %.2f' % (
+                name, '%.2f' % last[col + 1] if last and now - last[0] < 3 else '---', sum(vals) / len(vals), self.peak(col, max(vals)))
+        lab.config(text=text)
+        cv.delete('all')
+        w, h = cv.winfo_width(), cv.winfo_height()
+        if w < 60 or h < 60:
+            return
+        px, py, pr = 48, 18, 14
+        hi = max(vals + [0.1]) * 1.1
+
+        def X(t):
+            return w - pr - (now - t) / self.win * (w - px - pr)
+
+        def Y(v):
+            return h - py - v / hi * (h - 2 * py)
+
+        mono = ('TkFixedFont', 8)
+        for g in range(4):
+            gv = hi * g / 3
+            cv.create_line(px, Y(gv), w - pr, Y(gv), fill='#222222')
+            cv.create_text(4, Y(gv), text='%.3g' % gv, fill='#888888', anchor='w', font=mono)
+        for k in range(5):
+            label = 'now' if k == 4 else '-' + ago(self.win * (4 - k) / 4)
+            anchor = 'w' if k == 0 else ('e' if k == 4 else 'center')
+            cv.create_text(px + k * (w - px - pr) / 4, h - 7, text=label, fill='#888888', anchor=anchor, font=mono)
+        for a, b in zip(d, d[1:]):
+            if b[0] - a[0] < gap:
+                cv.create_line(X(a[0]), Y(a[1]), X(b[0]), Y(b[1]), fill=color, width=2)
+
+
 class App:
     def __init__(self, root):
         self.root = root
@@ -1248,6 +1483,7 @@ class App:
         self.log = []
         self.win = 600
         self.charts = None
+        self.traffic = None
         self.pdel = False
         self.presets = [p for p in self.cfg.get('presets', [])
                         if isinstance(p, dict) and isinstance(p.get('n'), str) and isinstance(p.get('v'), str)][:MAX_PRESETS]
@@ -1272,6 +1508,8 @@ class App:
         self.root.after(50, self.drain)
         self.schedule(300)
         self.root.after(HEARTBEAT_MS, self.heartbeat)
+        self.tlog = TrafficLog(self)
+        self.root.after(TRAFFIC_MS, self.tlog.poll)
 
     def store(self):
         self.cfg['host'] = self.host_var.get().strip()
@@ -1377,7 +1615,8 @@ class App:
         btns = tk.Frame(hw, bg=BOX)
         btns.pack(fill='x', pady=(4, 0))
         spec = [
-            ('SUGGEST', '#660066', self.do_suggest), ('OOKLA', '#004488', lambda: webbrowser.open('https://www.speedtest.net')),
+            ('SUGGEST', '#660066', self.do_suggest), ('TRAFFIC', '#004488', self.open_traffic),
+            ('OOKLA', '#004488', lambda: webbrowser.open('https://www.speedtest.net')),
             ('CHARTS', '#ff6600', self.open_charts), ('CSV', '#006666', self.save_signal_csv),
             ('ALARM', '#aa0066', self.alarm_cfg), ('ALERT 5G', '#aa6600', self.toggle_a5),
             ('AI', '#663399', self.open_ai), ('HIDE', '#335577', self.toggle_hide),
@@ -1808,6 +2047,12 @@ class App:
             self.charts.top.lift()
             return
         self.charts = ChartWindow(self)
+
+    def open_traffic(self):
+        if self.traffic and self.traffic.alive():
+            self.traffic.top.lift()
+            return
+        self.traffic = TrafficWindow(self)
 
     def set_quality(self, grp, sinr):
         if not finite(sinr):
@@ -2295,6 +2540,7 @@ class App:
             return
         self.destroyed = True
         self.store()
+        self.tlog.save()
         if self.watch_timer:
             try:
                 self.root.after_cancel(self.watch_timer)
